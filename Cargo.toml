@@ -1,0 +1,17 @@
+[package]
+name = "shotty"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.28", features = ["default"] }
+egui = "0.28"
+xcap = "0.3"
+arboard = "3.4"
+tray-icon = "0.19"
+global-hotkey = "0.6"
+dirs = "5.0"
+chrono = "0.4"
+anyhow = "1.0"
+image = "0.25"
+rfd = "0.15"
