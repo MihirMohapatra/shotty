@@ -1,11 +1,13 @@
-use eframe::egui;
-use std::sync::mpsc;
-use tray_icon::{TrayIconBuilder, menu::Menu};
-use xcap::Monitor;
 use arboard::Clipboard;
 use chrono::Local;
-use std::path::PathBuf;
+use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rfd::FileDialog;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+use tray_icon::{menu::Menu, TrayIconBuilder};
+use xcap::Monitor;
 
 #[derive(PartialEq)]
 #[allow(dead_code)]
@@ -24,9 +26,16 @@ struct PendingCapture {
     h: u32,
 }
 
+enum AppEvent {
+    FullscreenCapture(Result<xcap::image::DynamicImage, String>),
+    RegionCapture(Result<xcap::image::DynamicImage, String>),
+}
+
 struct ShottyApp {
     status: String,
-    rx: mpsc::Receiver<String>,
+    tx: mpsc::Sender<AppEvent>,
+    rx: mpsc::Receiver<AppEvent>,
+    capture_in_progress: bool,
     region_active: bool,
     stored_screenshot: Option<xcap::image::DynamicImage>,
     overlay_start: Option<egui::Pos2>,
@@ -35,10 +44,12 @@ struct ShottyApp {
 }
 
 impl ShottyApp {
-    fn new(rx: mpsc::Receiver<String>) -> Self {
+    fn new(tx: mpsc::Sender<AppEvent>, rx: mpsc::Receiver<AppEvent>) -> Self {
         Self {
             status: "Ready".to_string(),
+            tx,
             rx,
+            capture_in_progress: false,
             region_active: false,
             stored_screenshot: None,
             overlay_start: None,
@@ -46,15 +57,116 @@ impl ShottyApp {
             pending: None,
         }
     }
+
+    fn start_fullscreen_capture(&mut self, frame: &eframe::Frame) {
+        if self.capture_in_progress {
+            return;
+        }
+
+        self.capture_in_progress = true;
+        self.status = "capturing fullscreen...".to_string();
+        let tx = self.tx.clone();
+
+        #[cfg(target_os = "windows")]
+        let hwnd = match window_hwnd(frame) {
+            Ok(hwnd) => hwnd,
+            Err(e) => {
+                self.capture_in_progress = false;
+                self.status = format!("error: {}", e);
+                return;
+            }
+        };
+
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            let result = capture_with_hidden_window(hwnd, capture_all_monitors_inner);
+
+            #[cfg(not(target_os = "windows"))]
+            let result = capture_all_monitors_inner();
+
+            let _ = tx.send(AppEvent::FullscreenCapture(result));
+        });
+    }
+
+    fn start_region_capture(&mut self, frame: &eframe::Frame) {
+        if self.capture_in_progress {
+            return;
+        }
+
+        self.capture_in_progress = true;
+        self.status = "capturing region...".to_string();
+        let tx = self.tx.clone();
+
+        #[cfg(target_os = "windows")]
+        let hwnd = match window_hwnd(frame) {
+            Ok(hwnd) => hwnd,
+            Err(e) => {
+                self.capture_in_progress = false;
+                self.status = format!("error: {}", e);
+                return;
+            }
+        };
+
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            let result = capture_with_hidden_window(hwnd, capture_primary_monitor);
+
+            #[cfg(not(target_os = "windows"))]
+            let result = capture_primary_monitor();
+
+            let _ = tx.send(AppEvent::RegionCapture(result));
+        });
+    }
+
+    fn finish_fullscreen_capture(&mut self, image: xcap::image::DynamicImage) {
+        let default_name = format!("shotty_{}.png", Local::now().format("%Y-%m-%d_%H-%M-%S"));
+        let pictures = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
+
+        if let Some(path) = FileDialog::new()
+            .set_title("Save Screenshot")
+            .set_directory(&pictures)
+            .set_file_name(&default_name)
+            .add_filter("PNG Image", &["png"])
+            .save_file()
+        {
+            match save_and_copy(&image, &path) {
+                Ok(p) => self.status = format!("saved + copied\n{}", p),
+                Err(e) => self.status = format!("error: {}", e),
+            }
+        } else {
+            copy_to_clipboard(&image);
+            self.status = "save cancelled · copied to clipboard".to_string();
+        }
+    }
+
+    fn finish_region_capture(&mut self, ctx: &egui::Context, image: xcap::image::DynamicImage) {
+        self.stored_screenshot = Some(image);
+        self.overlay_start = None;
+        self.overlay_end = None;
+        self.region_active = true;
+        self.status = "drag to select a region".to_string();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
+    }
 }
 
 impl eframe::App for ShottyApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Ok(msg) = self.rx.try_recv() {
-            self.status = msg;
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.capture_in_progress = false;
+            match event {
+                AppEvent::FullscreenCapture(result) => match result {
+                    Ok(image) => self.finish_fullscreen_capture(image),
+                    Err(e) => self.status = format!("error: {}", e),
+                },
+                AppEvent::RegionCapture(result) => match result {
+                    Ok(image) => self.finish_region_capture(ctx, image),
+                    Err(e) => self.status = format!("error: {}", e),
+                },
+            }
         }
 
-        
         if self.region_active {
             let screen_rect = ctx.screen_rect();
 
@@ -63,7 +175,6 @@ impl eframe::App for ShottyApp {
                 .show(ctx, |ui| {
                     let painter = ui.painter();
 
-                    // Subtle darken so user can see the desktop through it
                     painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(40));
 
                     let response = ui.interact(screen_rect, ui.next_auto_id(), egui::Sense::drag());
@@ -78,13 +189,12 @@ impl eframe::App for ShottyApp {
 
                     if let (Some(start), Some(end)) = (self.overlay_start, self.overlay_end) {
                         let rect = egui::Rect::from_two_pos(start, end);
-                        // Clear the darken inside the selection
                         painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(0));
                         painter.rect_stroke(rect, 2.0, egui::Stroke::new(3.0, ACCENT));
 
                         let pw = ((start.x - end.x).abs() * ctx.pixels_per_point()) as u32;
                         let ph = ((start.y - end.y).abs() * ctx.pixels_per_point()) as u32;
-                        let label = format!("{} × {}", pw, ph);
+                        let label = format!("{} x {}", pw, ph);
                         painter.text(
                             egui::pos2(rect.min.x + 8.0, rect.min.y - 20.0),
                             egui::Align2::LEFT_BOTTOM,
@@ -93,7 +203,12 @@ impl eframe::App for ShottyApp {
                             egui::Color32::WHITE,
                         );
 
-                        for &corner in &[rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()] {
+                        for &corner in &[
+                            rect.left_top(),
+                            rect.right_top(),
+                            rect.left_bottom(),
+                            rect.right_bottom(),
+                        ] {
                             painter.circle_filled(corner, 4.0, ACCENT);
                         }
                     }
@@ -122,7 +237,13 @@ impl eframe::App for ShottyApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(false));
 
                             if let Some(image) = self.stored_screenshot.take() {
-                                self.pending = Some(PendingCapture { image, x: px, y: py, w: pw, h: ph });
+                                self.pending = Some(PendingCapture {
+                                    image,
+                                    x: px,
+                                    y: py,
+                                    w: pw,
+                                    h: ph,
+                                });
                             }
                             self.region_active = false;
                             self.overlay_start = None;
@@ -134,7 +255,6 @@ impl eframe::App for ShottyApp {
             return;
         }
 
-        // Process pending region capture (window is restored by now)
         if let Some(p) = self.pending.take() {
             match save_region_screenshot(p.image, p.x, p.y, p.w, p.h) {
                 Ok(path) => self.status = format!("region saved\n{}", path),
@@ -170,7 +290,14 @@ impl eframe::App for ShottyApp {
                         let card_frame = egui::Frame {
                             fill: ctx.style().visuals.faint_bg_color,
                             rounding: 8.0.into(),
-                            stroke: egui::Stroke::new(1.0, ctx.style().visuals.window_stroke().color.gamma_multiply(0.4)),
+                            stroke: egui::Stroke::new(
+                                1.0,
+                                ctx.style()
+                                    .visuals
+                                    .window_stroke()
+                                    .color
+                                    .gamma_multiply(0.4),
+                            ),
                             inner_margin: egui::Margin::symmetric(16.0, 14.0),
                             ..Default::default()
                         };
@@ -178,32 +305,14 @@ impl eframe::App for ShottyApp {
                         card_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Full Screen").size(15.0).strong());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    capture_button(ui, ACCENT, "Capture", |_| {
-                                        match capture_all_monitors() {
-                                            Ok(image) => {
-                                                let default_name = format!("shotty_{}.png", Local::now().format("%Y-%m-%d_%H-%M-%S"));
-                                                let pictures = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
-                                                if let Some(path) = FileDialog::new()
-                                                    .set_title("Save Screenshot")
-                                                    .set_directory(&pictures)
-                                                    .set_file_name(&default_name)
-                                                    .add_filter("PNG Image", &["png"])
-                                                    .save_file()
-                                                {
-                                                    match save_and_copy(&image, &path) {
-                                                        Ok(p) => self.status = format!("saved + copied\n{}", p),
-                                                        Err(e) => self.status = format!("error: {}", e),
-                                                    }
-                                                } else {
-                                                    copy_to_clipboard(&image);
-                                                    self.status = "save cancelled · copied to clipboard".to_string();
-                                                }
-                                            }
-                                            Err(e) => self.status = format!("error: {}", e),
-                                        }
-                                    });
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        capture_button(ui, ACCENT, "Capture", |_| {
+                                            self.start_fullscreen_capture(frame);
+                                        });
+                                    },
+                                );
                             });
                             ui.add_space(4.0);
                             ui.label(
@@ -218,11 +327,14 @@ impl eframe::App for ShottyApp {
                         card_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Region").size(15.0).strong());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    capture_button(ui, ACCENT, "Select", |_| {
-                                        self.start_region_capture(ctx);
-                                    });
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        capture_button(ui, ACCENT, "Select", |_| {
+                                            self.start_region_capture(frame);
+                                        });
+                                    },
+                                );
                             });
                             ui.add_space(4.0);
                             ui.label(
@@ -237,7 +349,10 @@ impl eframe::App for ShottyApp {
                         egui::Frame {
                             fill: egui::Color32::from_rgb(20, 20, 30),
                             rounding: 6.0.into(),
-                            stroke: egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 40, 50)),
+                            stroke: egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(40, 40, 50),
+                            ),
                             inner_margin: egui::Margin::symmetric(14.0, 12.0),
                             ..Default::default()
                         }
@@ -271,10 +386,18 @@ impl eframe::App for ShottyApp {
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             badge(ui, "PrtSc");
-                            ui.label(egui::RichText::new("Full screen").size(11.0).color(egui::Color32::GRAY));
+                            ui.label(
+                                egui::RichText::new("Full screen")
+                                    .size(11.0)
+                                    .color(egui::Color32::GRAY),
+                            );
                             ui.add_space(16.0);
                             badge(ui, "Ctrl+PrtSc");
-                            ui.label(egui::RichText::new("Region").size(11.0).color(egui::Color32::GRAY));
+                            ui.label(
+                                egui::RichText::new("Region")
+                                    .size(11.0)
+                                    .color(egui::Color32::GRAY),
+                            );
                         });
                     });
             });
@@ -298,44 +421,30 @@ fn badge(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-fn capture_button(ui: &mut egui::Ui, color: egui::Color32, label: &str, on_click: impl FnOnce(&mut egui::Ui)) {
-    let button = egui::Button::new(
-        egui::RichText::new(label).size(13.0).color(color).strong(),
-    )
-    .fill(color.gamma_multiply(0.2))
-    .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)));
+fn capture_button(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    label: &str,
+    on_click: impl FnOnce(&mut egui::Ui),
+) {
+    let button =
+        egui::Button::new(egui::RichText::new(label).size(13.0).color(color).strong())
+            .fill(color.gamma_multiply(0.2))
+            .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)));
 
     if ui.add(button).clicked() {
         on_click(ui);
     }
 }
 
-impl ShottyApp {
-    fn start_region_capture(&mut self, ctx: &egui::Context) {
-        match capture_screenshot() {
-            Ok(img) => self.stored_screenshot = Some(img),
-            Err(e) => {
-                self.status = format!("error: {}", e);
-                return;
-            }
-        }
-        self.overlay_start = None;
-        self.overlay_end = None;
-        self.region_active = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
-    }
-}
-
-fn capture_screenshot() -> Result<xcap::image::DynamicImage, String> {
+fn capture_primary_monitor() -> Result<xcap::image::DynamicImage, String> {
     let monitors = Monitor::all().map_err(|e| e.to_string())?;
     let primary = monitors.first().ok_or("No monitor")?;
     let image = primary.capture_image().map_err(|e| e.to_string())?;
     Ok(xcap::image::DynamicImage::ImageRgba8(image))
 }
 
-fn capture_all_monitors() -> Result<xcap::image::DynamicImage, String> {
+fn capture_all_monitors_inner() -> Result<xcap::image::DynamicImage, String> {
     let monitors = Monitor::all().map_err(|e| e.to_string())?;
     if monitors.is_empty() {
         return Err("No monitor found".to_string());
@@ -362,7 +471,85 @@ fn capture_all_monitors() -> Result<xcap::image::DynamicImage, String> {
     Ok(xcap::image::DynamicImage::ImageRgba8(canvas))
 }
 
-fn save_region_screenshot(mut image: xcap::image::DynamicImage, x: u32, y: u32, width: u32, height: u32) -> Result<String, String> {
+#[cfg(target_os = "windows")]
+fn window_hwnd(frame: &eframe::Frame) -> Result<isize, String> {
+    let handle = frame.window_handle().map_err(|e| e.to_string())?;
+    let raw = handle.as_raw();
+    let RawWindowHandle::Win32(window) = raw else {
+        return Err("unsupported window handle".to_string());
+    };
+
+    Ok(window.hwnd.get())
+}
+
+#[cfg(target_os = "windows")]
+fn capture_with_hidden_window<T>(
+    hwnd_value: isize,
+    capture: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let hwnd = hwnd_value as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+            hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            windows_sys::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+    }
+    wait_for_compositor();
+
+    let result = capture();
+
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+            hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+    }
+    wait_for_compositor();
+
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_compositor() {
+    unsafe {
+        let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    std::thread::sleep(Duration::from_millis(220));
+}
+
+fn save_region_screenshot(
+    mut image: xcap::image::DynamicImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
     let cropped = image.crop(x, y, width, height);
 
     let default_name = format!("shotty_{}.png", Local::now().format("%Y-%m-%d_%H-%M-%S"));
@@ -397,14 +584,13 @@ fn copy_to_clipboard(image: &xcap::image::DynamicImage) {
 }
 
 #[allow(dead_code)]
-fn setup_tray(_tx: mpsc::Sender<String>) -> tray_icon::TrayIcon {
+fn setup_tray(_tx: mpsc::Sender<AppEvent>) -> tray_icon::TrayIcon {
     let menu = Menu::new();
     let _ = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Shotty")
         .build();
-    // Tray menu can be expanded later
-    unreachable!() // Placeholder - tray setup needs more work
+    unreachable!()
 }
 
 fn load_icon() -> egui::IconData {
@@ -420,7 +606,7 @@ fn load_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    let (_tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -436,7 +622,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(ShottyApp::new(rx)))
+            Ok(Box::new(ShottyApp::new(tx, rx)))
         }),
     )
 }

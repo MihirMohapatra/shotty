@@ -4202,8 +4202,10 @@ dependencies = [
  "egui",
  "global-hotkey",
  "image",
+ "raw-window-handle 0.6.2",
  "rfd",
  "tray-icon",
+ "windows-sys 0.61.2",
  "xcap",
 ]
 
