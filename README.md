@@ -1,6 +1,6 @@
 # shotty
 
-A lightweight screenshot tool built with Rust and egui.
+A lightweight screenshot tool built with Rust and egui.It capture full screen shot.
 
 ## Features
 
