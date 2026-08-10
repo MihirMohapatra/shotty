@@ -9,7 +9,7 @@ A lightweight screenshot tool built with Rust and egui.It capture full screen sh
 - Auto-copies screenshots to clipboard
 - Save dialog with timestamped filenames
 
-## Usage
+## Usage:
 
 | Action              | Shortcut     |
 |---------------------|--------------|
